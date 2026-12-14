@@ -42,7 +42,7 @@ try {
     function home_option(): void
     {
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-            !isset($_POST['csrf_token']) || hash_equals($_SESSION['csrf_token'], $_POST['csrf_token']) ?: die('CSRF token validation failed');
+            csrf_check(); // CSRF 保护
             $post = $_POST ?? null;
             if ($post !== null) {
                 $post_count = count($post); // 获取数组长度
@@ -53,6 +53,13 @@ try {
                     $home_theme = htmlspecialchars(filter_input(INPUT_POST, 'selected-option-0', FILTER_SANITIZE_FULL_SPECIAL_CHARS), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
                     $home_title = htmlspecialchars(filter_input(INPUT_POST, 'home-title', FILTER_SANITIZE_FULL_SPECIAL_CHARS), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
                     $home_content = htmlspecialchars(filter_input(INPUT_POST, 'home-content', FILTER_SANITIZE_FULL_SPECIAL_CHARS), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+                    // 验证主题有效性（必须是 themes 目录下已有的文件夹，防止路径遍历）
+                    $themes_dir = dirname(dirname(__DIR__)) . '/content/themes/';
+                    $themes = array_map('basename', array_filter(glob($themes_dir . '*'), 'is_dir'));
+                    if (!in_array($home_theme, $themes, true)) {
+                        echo "<script>alert('Theme is invalid');</script>";
+                        throw new Exception('Theme does not exist');
+                    }
                     // 单选框
                     $home_search = isset($_POST['home-search']) ? htmlspecialchars(filter_input(INPUT_POST, 'home-search', FILTER_SANITIZE_FULL_SPECIAL_CHARS), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') : false;
                     $home_login = isset($_POST['home-login']) ? htmlspecialchars(filter_input(INPUT_POST, 'home-login', FILTER_SANITIZE_FULL_SPECIAL_CHARS), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') : false;
@@ -97,7 +104,7 @@ try {
     <title><?php echo htmlspecialchars($translations['title'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?></title>
     <link rel="icon" type="image/ico" href="../../Akylor.ico">
     <link rel="stylesheet" type="text/css" href="../css/style.css">
-    <link rel="stylesheet" type="text/css" href="../css/home-style.css">
+    <link rel="stylesheet" type="text/css" href="../css/form-style.css">
     <link rel='stylesheet' type='text/css' href='../../css/loading.css'>
     <script src="../js/style.js"></script>
     <script src="../../js/loading.js"></script>

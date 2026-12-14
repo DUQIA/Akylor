@@ -1,11 +1,14 @@
 <?php
 
 $file = dirname(__DIR__) . '/language.php'; // 使用绝对路径
-if (file_exists($file)) {
+$id_file = dirname(__DIR__) . '/session_id.php';
+if (file_exists($file) && file_exists($id_file)) {
   require $file; // 仅在文件存在的情况下包含
+  require_once $id_file;
 } else {
   die('File does not exist');
 }
+security_headers(); // 安全响应头
 $language = LANGUAGE;
 $translations = TRANSLATIONS;
 ?>

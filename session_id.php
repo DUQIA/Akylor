@@ -1,18 +1,28 @@
 <?php
 
-// 不要将敏感信息暴露给用户
+// 不要将敏感信息暴露给用户（错误只写入服务器的错误日志，不在页面显示）
 error_reporting(E_ALL);
 ini_set('display_errors', 0);
-
-// 暴露更多的错误消息
-// ini_set('display_errors', 1);
-// ini_set('display_startup_errors', 1);
-// error_reporting(E_ALL);
+ini_set('display_startup_errors', 0);
 
 try {
+    // 安全响应头
+    function security_headers(): void
+    {
+        header('X-Frame-Options: SAMEORIGIN'); // 禁止其它网站嵌入本站页面（点击劫持）
+        header('X-Content-Type-Options: nosniff'); // 禁止浏览器猜测资源类型
+        // 同源请求保留完整 Referer，跨源请求只发送域名
+        // 注意：check() 依赖同源请求的 Referer，不能改为 no-referrer
+        header('Referrer-Policy: strict-origin-when-cross-origin');
+        header("Content-Security-Policy: frame-ancestors 'self'"); // 禁止其它网站嵌入本站页面
+    }
+
     // 设置 cookie
     function start_session(): void
     {
+        // 所有页面都在输出内容前调用 start_session，在这里统一设置安全响应头
+        security_headers();
+
         session_name('UID');
         ini_set('session.use_strict_mode', 1); // 开启严格模式
 
@@ -39,6 +49,51 @@ try {
         }
     }
 
+    // 校验来源地址（Origin 或 Referer）是否为本站：主机必须完全一致，端口必须一致
+    // （双方都未填写端口，或填写的端口相同）；协议不比较，反向代理可能在前面终止 HTTPS
+    function same_site(string $url): bool
+    {
+        $parts = parse_url($url);
+        // 只接受 http、https 协议，且不允许携带用户信息（如 http://本站@evil.com）
+        if ($parts === false || !isset($parts['scheme'], $parts['host']) || isset($parts['user']) || isset($parts['pass'])) {
+            return false;
+        }
+        if (!in_array(strtolower($parts['scheme']), ['http', 'https'], true)) {
+            return false;
+        }
+
+        // 获取服务器的主机和端口（[IPv6] 的端口写在 ] 之后）
+        $host = $_SERVER['HTTP_HOST'] ?? '';
+        $port = null;
+        if (preg_match('/^(.+):(\d+)$/', $host, $matches) === 1) {
+            $host = $matches[1];
+            $port = (int)$matches[2];
+        }
+        if ($host === '') {
+            return false;
+        }
+
+        if (strcasecmp($parts['host'], $host) !== 0) {
+            return false;
+        }
+        // 端口必须一致：双方都未填写，或填写的端口相同
+        $url_port = $parts['port'] ?? null;
+        return $url_port === $port;
+    }
+
+    // 验证是否为已登录管理员的会话（Cookie 中的会话 ID 与数据库记录的一致）
+    function session_valid(): bool
+    {
+        if (!isset($_COOKIE['UID']) || !is_string($_COOKIE['UID']) || $_COOKIE['UID'] !== session_id()) {
+            return false;
+        }
+        $db = __DIR__ . '/db_dispose.php';
+        (file_exists($db)) ? include_once $db : die('File does not exist');
+        // Cookie查询
+        $db_class = new Db();
+        return $db_class->dbCookie();
+    }
+
     // 检查是否已设置 SID cookie 并与当前会话 ID 匹配
     function check(): void
     {
@@ -47,42 +102,34 @@ try {
         header("Pragma: no-cache"); // HTTP 1.0.
         header("Expires: 0"); // Proxies.
 
-        // 获取服务器的域名
-        $host = htmlspecialchars($_SERVER['HTTP_HOST'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-
-        // 验证 Origin 或 Referer 头是否来自合法域名
+        // 验证 Origin 或 Referer 头是否来自本站
         $valid_origin = false;
         if (isset($_SERVER['HTTP_ORIGIN'])) {
-            $origin = htmlspecialchars($_SERVER['HTTP_ORIGIN'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-            if (stripos($origin, $host) !== false) {
-                $valid_origin = true;
-            }
+            $valid_origin = same_site($_SERVER['HTTP_ORIGIN']);
         } elseif (isset($_SERVER['HTTP_REFERER'])) {
-            $referer = $_SERVER['HTTP_REFERER'];
-            if (stripos($referer, $host) !== false) {
-                $valid_origin = true;
-            }
+            $valid_origin = same_site($_SERVER['HTTP_REFERER']);
         }
 
         if (!$valid_origin) {
             redirect('/login');
         }
-        
-        // 验证 cookie 有效性
-        if (isset($_COOKIE['UID'])) {
-            $db = __DIR__ . '/db_dispose.php';
-            (file_exists($db)) ? include_once $db : die('File does not exist');
-            // Cookie查询
-            $db_class = new Db();
-            $cookie = $db_class->dbCookie();
-        }
-        if (!isset($_COOKIE['UID']) || $_COOKIE['UID'] !== session_id() || $cookie !== session_id()) {
+
+        // 验证会话
+        if (!session_valid()) {
             redirect('/login');
         }
     }
 
+    // CSRF 校验（POST 请求必须携带与会话中一致的 token）
+    function csrf_check(): void
+    {
+        if (!isset($_POST['csrf_token'], $_SESSION['csrf_token']) || !is_string($_POST['csrf_token']) || !hash_equals($_SESSION['csrf_token'], $_POST['csrf_token'])) {
+            die('CSRF token validation failed');
+        }
+    }
+
     // 页面跳转
-    function redirect($flie): void
+    function redirect(string $flie): void
     {
         $protocol = (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https://' : 'http://';
         $host = htmlspecialchars($_SERVER['HTTP_HOST'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
@@ -92,7 +139,7 @@ try {
     }
 
     // 等待跳转
-    function wait($dir): string
+    function wait(string $dir): string
     {
         $protocol = (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https://' : 'http://';
         $host = htmlspecialchars($_SERVER['HTTP_HOST'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');

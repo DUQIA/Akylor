@@ -19,8 +19,8 @@ $translations = TRANSLATIONS;
 // 启动会话
 start_session();
 
-// 获取当前步骤
-$step = isset($_POST['step']) ? $_POST['step'] : 1;
+// 获取当前步骤（只接受整数）
+$step = (isset($_POST['step']) && is_string($_POST['step']) && preg_match('/^\d+$/', $_POST['step']) === 1) ? (int)$_POST['step'] : 1;
 
 // CSRF 保护
 $csrf_token = !isset($_SESSION['csrf_token']) ? bin2hex(random_bytes(32)) : $_SESSION['csrf_token']; // 生成 CSRF token
@@ -31,7 +31,7 @@ function login_step(int &$step): int
 {
     try {
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-            !isset($_POST['csrf_token']) || hash_equals($_SESSION['csrf_token'], $_POST['csrf_token']) ?: die('CSRF token validation failed');
+            csrf_check(); // CSRF 保护
             switch ($step) {
                 case 1:
                     // IP记录
@@ -39,7 +39,7 @@ function login_step(int &$step): int
                     $db_class->dbIp();
                     // 获取用户输入的用户名和密码
                     $ad_name = htmlspecialchars(filter_input(INPUT_POST, 'ad_name', FILTER_SANITIZE_FULL_SPECIAL_CHARS), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-                    $ad_pass = htmlspecialchars(filter_input(INPUT_POST, 'ad_pass', FILTER_SANITIZE_FULL_SPECIAL_CHARS), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+                    $ad_pass = (string)filter_input(INPUT_POST, 'ad_pass', FILTER_DEFAULT); // 密码不做任何处理
                     $login_value = $db_class->dbLogin($ad_name, $ad_pass);
                     $step = $login_value;
                     break;
@@ -59,6 +59,11 @@ function login_step(int &$step): int
 
 // 将内部步骤传递给外部
 $step = login_step($step);
+
+// 登录成功：在输出页面内容之前跳转到后台（输出内容之后再发送 Location 会失效）
+if ($step !== 1) {
+    redirect('/admin');
+}
 ?>
 <!DOCTYPE html>
 <html lang="<?php echo htmlspecialchars($language, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?>">
@@ -91,20 +96,6 @@ $step = login_step($step);
                     <input type="submit" id="submit" value="<?php echo htmlspecialchars($translations['submit'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); ?>">
                     </div>
                 </body>
-            <?php elseif ($step === 2): ?>
-                <body>
-                    <div class="container">
-                    <h1><img src="../Akylor.ico" alt="icon" style="width: 100px;"></h1>
-                    </div>
-                </body>
-            <?php else: ?>
-                <?php
-                $protocol = (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https://' : 'http://';
-                $host = htmlspecialchars($_SERVER['HTTP_HOST'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-                $url = $protocol . $host . '/admin'; // 构建完整 URL
-                header('Location: ' . $url);
-                exit(); // 确保在重定向后停止脚本执行
-                ?>
             <?php endif; ?>
         </form>
         <script>

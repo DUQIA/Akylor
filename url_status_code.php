@@ -2,7 +2,7 @@
 
 class StatusCode {
     private string $update_url = 'https://api.github.com/repos/DUQIA/Akylor/releases';
-    private string $current_version = 'v0.0.02';
+    private string $current_version = 'v0.0.03';
 
     // 获取状态码，并判断
     private function code(string $command): array|false

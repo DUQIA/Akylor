@@ -16,6 +16,29 @@ class Db {
     private mysqli $conn;
     private string $home_config = 'home_config';
     private string $home_labels = 'home_labels';
+    private string $login_attempts = 'login_attempts';
+
+    // 登录限制：同一 IP 在 LOGIN_LIMIT_WINDOW 秒内登录失败 LOGIN_LIMIT_COUNT 次后，拒绝该 IP 的登录
+    private const LOGIN_LIMIT_COUNT = 10;
+    private const LOGIN_LIMIT_WINDOW = 900; // 15 分钟
+
+    // 获取当前 ip 地址
+    private function ip(): string
+    {
+        return (filter_var($_SERVER['REMOTE_ADDR'], FILTER_VALIDATE_IP)) ?: 'invalid Ip';
+    }
+
+    // 会话 ID 的摘要（数据库中不保存明文的会话 ID）
+    private function sessionHash(string $sid): string
+    {
+        return hash('sha256', $sid);
+    }
+
+    // 旧版本的密码处理：对密码进行 HTML 转义后再计算哈希
+    private function legacyPass(string $pass): string
+    {
+        return htmlspecialchars(filter_var($pass, FILTER_SANITIZE_FULL_SPECIAL_CHARS), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    }
 
     // 初始化连接
     public function __construct()
@@ -220,22 +243,46 @@ class Db {
     // 登录
     public function dbLogin(string $name, string $pass): int
     {
+        $ip = $this->ip(); // 获取当前ip地址
+
+        // 登录失败次数限制
+        if (!$this->dbLoginCheck()) {
+            echo "<script>alert('Too many login attempts, please try again later');</script>";
+            throw new Exception('Login limited: IP: ' . $ip);
+        }
+
         // 查询 用户
         $command = 'SELECT user, pass, session_id, is_active FROM users WHERE user = ?';
         $row = $this->dbQueryResult($command, 's', [$name], 'Login failed');
         if ($row) {
-            if (password_verify($pass, $row['pass'])) { // 验证密码
-                // 登录成功
-                
-                // 唯一登录
-                $new_sid = session_id();
-                $sid = $row['session_id'];
-                if ($sid !== $new_sid) {
-                    $cookie = htmlspecialchars($new_sid, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-                    $update_command = 'UPDATE users SET session_id = ? WHERE user = ?';
-                    $this->dbUpdate($update_command, 'ss', [$cookie, $name], 'Update session failed');
+            $verified = password_verify($pass, $row['pass']); // 验证密码
+            // 兼容旧版本：旧版本对密码进行 HTML 转义后再计算哈希
+            $legacy = !$verified && password_verify($this->legacyPass($pass), $row['pass']);
+            if ($verified || $legacy) {
+                // 账户未激活
+                if ($row['is_active'] !== 1) {
+                    echo "<script>alert('Account is not active');</script>";
+                    throw new Exception('Login inactive: IP: ' . $ip . ' user: ' . $name);
                 }
-                return $row['is_active'] === 1 ? 2 : 3; // 用户激活或未激活
+
+                // 登录成功
+                // 旧版本保存的是 HTML 转义后密码的哈希，改为原始密码的哈希
+                if ($legacy) {
+                    $update_pass = 'UPDATE users SET pass = ? WHERE user = ?';
+                    $this->dbUpdate($update_pass, 'ss', [password_hash($pass, PASSWORD_ARGON2I), $name], 'Update password failed');
+                }
+
+                // 登录成功，清除当前 IP 的登录失败记录
+                $delete_command = "DELETE FROM {$this->login_attempts} WHERE ip = ?";
+                $this->dbUpdate($delete_command, 's', [$ip], 'Delete login attempts failed');
+
+                // 唯一登录
+                $new_sid = $this->sessionHash(session_id());
+                if ($row['session_id'] !== $new_sid) {
+                    $update_command = 'UPDATE users SET session_id = ? WHERE user = ?';
+                    $this->dbUpdate($update_command, 'ss', [$new_sid, $name], 'Update session failed');
+                }
+                return 2; // 登录成功
             } else {
                 echo "<script>alert('Logon failed');</script>";
             // 密码错误
@@ -244,28 +291,88 @@ class Db {
             echo "<script>alert('Logon failed');</script>";
             // 用户不存在
         }
-        $ip = (filter_var($_SERVER['REMOTE_ADDR'], FILTER_VALIDATE_IP)) ?: 'invalid Ip'; // 获取当前ip地址
+        // 记录登录失败
+        $this->dbLoginFailed();
         throw new Exception('Login failed: IP: '. $ip . ' user: ' . $name);
-        return 1; // 默认返回
     }
 
-    // cookie 验证
-    public function dbCookie(): string|false
+    // 密码修改
+    public function dbPass(string $old_pass, string $new_pass): bool
     {
-        if (!isset($_COOKIE['UID'])) {
+        // 查询 UID
+        if (!isset($_COOKIE['UID']) || !is_string($_COOKIE['UID'])) {
             check();
         }
-        $cookie = htmlspecialchars($_COOKIE['UID'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-        // 查询 cookie.
+        $sid = $this->sessionHash($_COOKIE['UID']); // 数据库中保存的是会话 ID 的摘要
         $command = 'SELECT user, pass, session_id, is_active FROM users WHERE session_id = ?';
-        $row = $this->dbQueryResult($command, 's', [$cookie], 'Cookie verification failed');
+        $row = $this->dbQueryResult($command, 's', [$sid], 'Password modification failed');
         if ($row) {
-            return $row['session_id'];
-        } // else { // 唯一 id 检测
-        //   throw new Exception('Cookie verification failed');
-        // }
-        // 如果查询结果为空，返回 false
-        return false;
+            // 验证旧密码
+            if (password_verify($old_pass, $row['pass'])) {
+                // 修改密码
+                $pass = password_hash($new_pass, PASSWORD_ARGON2I);
+                $update_pass = 'UPDATE users SET pass = ? WHERE session_id = ?';
+                $this->dbUpdate($update_pass, 'ss', [$pass, $sid], 'Update session failed');
+                return True;
+            } else {
+                echo "<script>alert('Wrong password');</script>";
+            }
+        }
+        return FALSE;
+    }
+
+    // cookie 验证（当前会话是否为数据库中记录的管理员会话）
+    public function dbCookie(): bool
+    {
+        if (!isset($_COOKIE['UID']) || !is_string($_COOKIE['UID'])) {
+            return false;
+        }
+        // 查询 cookie.（账户被停用后，已有的会话也立即失效）
+        $command = 'SELECT session_id FROM users WHERE session_id = ? AND is_active = 1';
+        $row = $this->dbQueryResult($command, 's', [$this->sessionHash($_COOKIE['UID'])], 'Cookie verification failed');
+        // 查询结果为空则不是管理员会话
+        return !empty($row);
+    }
+
+    // 登录失败次数检查（同一 IP 在限制时间内失败次数过多则拒绝登录）
+    private function dbLoginCheck(): bool
+    {
+        $command = "SELECT COUNT(*) AS count FROM {$this->login_attempts} WHERE ip = ? AND time > ?";
+        try {
+            $row = $this->dbQueryResult($command, 'si', [$this->ip(), time() - self::LOGIN_LIMIT_WINDOW], 'Login limit query failed');
+        } catch (Exception $query_error) {
+            // 表不存在（1146）说明是旧版本安装的数据库，升级后放行；其它错误继续抛出
+            if ($this->conn->errno !== 1146) {
+                throw $query_error;
+            }
+            $this->dbUpgrade();
+            return true;
+        }
+        return empty($row) || $row['count'] < self::LOGIN_LIMIT_COUNT;
+    }
+
+    // 记录登录失败
+    private function dbLoginFailed(): void
+    {
+        $command = "INSERT INTO {$this->login_attempts} (ip, time) VALUES (?, ?)";
+        $this->dbUpdate($command, 'si', [$this->ip(), time()], 'Insert login attempt failed');
+        // 清理过期的记录
+        $command = "DELETE FROM {$this->login_attempts} WHERE time <= ?";
+        $this->dbUpdate($command, 'i', [time() - self::LOGIN_LIMIT_WINDOW], 'Delete login attempts failed');
+    }
+
+    // 旧版本数据库升级（缺少登录失败记录表时执行一次）
+    private function dbUpgrade(): void
+    {
+        $command = "CREATE TABLE IF NOT EXISTS {$this->login_attempts} (
+        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        ip VARCHAR(39) NOT NULL,
+        time INT(10) UNSIGNED NOT NULL
+        )";
+        $this->dbClear($command, 'Create login_attempts failed');
+        // 旧版本安装的账户默认未激活，且未激活状态并不生效，升级时激活已有的账户
+        $command = 'UPDATE users SET is_active = 1 WHERE is_active IS NULL OR is_active <> 1';
+        $this->dbClear($command, 'Activate users failed');
     }
 
     // home_config 配置更新
@@ -331,14 +438,7 @@ class Db {
                     (?, ?, ?),
                     (?, ?, ?)";
                 $default_labels_config = [
-                    '[About|关于]', 'button', '&amp;lt;img src=&amp;#039;https://avatars.githubusercontent.com/u/30207375?v=4&amp;amp;size=64&amp;#039; alt=&amp;#039;icon&amp;#039; width=&amp;#039;80px&amp;#039; height=&amp;#039;80px&amp;#039;&amp;gt;
-&amp;lt;h1&amp;gt;DUQIA&amp;lt;/h1&amp;gt;
-&amp;lt;p&amp;gt;[Akylor developer|Akylor 开发者]&amp;lt;/p&amp;gt;
-&amp;lt;span&amp;gt;
-&amp;lt;a class=&amp;#039;tooltip&amp;#039; href=&amp;#039;https://github.com/DUQIA&amp;#039; target=&amp;#039;_blank&amp;#039; rel=&amp;#039;nofollow noopener noreferrer&amp;#039;&amp;gt;&amp;lt;img src=&amp;#039;/content/themes/default/svg/github.svg&amp;#039; alt=&amp;#039;github&amp;#039; width=&amp;#039;25px&amp;#039; height=&amp;#039;25px&amp;#039;&amp;gt;
-&amp;lt;span class=&amp;#039;tooltip-text&amp;#039;&amp;gt;GitHub&amp;lt;/span&amp;gt;
-&amp;lt;/a&amp;gt;
-&amp;lt;/span&amp;gt;',
+                    '[About|关于]', 'button', "&amp;lt;img src=&amp;#039;https://avatars.githubusercontent.com/u/30207375?v=4&amp;amp;size=64&amp;#039; alt=&amp;#039;icon&amp;#039; width=&amp;#039;80px&amp;#039; height=&amp;#039;80px&amp;#039;&amp;gt;\n&amp;lt;h1&amp;gt;DUQIA&amp;lt;/h1&amp;gt;\n&amp;lt;p&amp;gt;[Akylor developer|Akylor 开发者]&amp;lt;/p&amp;gt;\n&amp;lt;span&amp;gt;\n&amp;lt;a class=&amp;#039;tooltip&amp;#039; href=&amp;#039;https://github.com/DUQIA&amp;#039; target=&amp;#039;_blank&amp;#039; rel=&amp;#039;nofollow noopener noreferrer&amp;#039;&amp;gt;&amp;lt;img src=&amp;#039;/content/themes/default/svg/github.svg&amp;#039; alt=&amp;#039;github&amp;#039; width=&amp;#039;25px&amp;#039; height=&amp;#039;25px&amp;#039;&amp;gt;\n&amp;lt;span class=&amp;#039;tooltip-text&amp;#039;&amp;gt;GitHub&amp;lt;/span&amp;gt;\n&amp;lt;/a&amp;gt;\n&amp;lt;/span&amp;gt;",
                     '[Product|产品]', 'dropdown', '&amp;lt;a href=&amp;#039;https://github.com/DUQIA/Akylor&amp;#039; target=&amp;#039;_blank&amp;#039; rel=&amp;#039;nofollow noopener noreferrer&amp;#039;&amp;gt;Akylor&amp;lt;/a&amp;gt;',
                     '[Blog|博客]', 'link', '&amp;lt;a href=&amp;#039;https://blog.akylor.us.kg&amp;#039; target=&amp;#039;_blank&amp;#039; rel=&amp;#039;nofollow noopener noreferrer&amp;#039;&amp;gt;[Blog|博客]&amp;lt;/a&amp;gt;'
                 ];

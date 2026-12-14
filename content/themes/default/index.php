@@ -3,11 +3,13 @@
 $db_file = dirname(dirname(dirname(__DIR__))) . '/db_dispose.php';
 $log_file = dirname(dirname(dirname(__DIR__))) . '/log.php';
 $id_file = dirname(dirname(dirname(__DIR__))) . '/session_id.php';
+$filter_file = dirname(dirname(dirname(__DIR__))) . '/html_filter.php';
 
-if (file_exists($db_file) && file_exists($log_file) && file_exists($id_file)) {
+if (file_exists($db_file) && file_exists($log_file) && file_exists($id_file) && file_exists($filter_file)) {
     require_once $db_file;
     require_once $log_file;
     require_once $id_file;
+    require_once $filter_file;
 } else {
     die('File does not exist');
 }
@@ -68,7 +70,8 @@ function label_style(array $labels): void
     foreach ($labels as $label) {
         $name = translate(htmlspecialchars($label['label_name'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'));
         $code = isset($label['label_content']) ? html_entity_decode($label['label_content'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') : '';
-        $html = translate(html_entity_decode($code, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'));
+        // 白名单过滤，只保留安全的标签和属性
+        $html = html_filter(translate(html_entity_decode($code, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')));
 
         switch ($label['label_type']) {
             case 'dropdown':
@@ -144,7 +147,8 @@ try {
         <div class='main'>
             <?php
                 $content_code = html_entity_decode($home_configs['home_content'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-                echo html_entity_decode($content_code, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+                // 白名单过滤，只保留安全的标签和属性
+                echo html_filter(html_entity_decode($content_code, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'));
             ?>
         </div>
     </body>

@@ -45,7 +45,6 @@ function home_label_panel(string $csrf_token, array $labels, array $home_label, 
         // 获取当前选中的标签
         $type = htmlspecialchars($home_label[$key]['label_type'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
         $contentCode = isset($home_label[$key]['label_content']) ? html_entity_decode($home_label[$key]['label_content'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') : '';
-        $content = html_entity_decode($contentCode, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 
         // 翻译
         $translatedType = htmlspecialchars($translationType, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
@@ -103,7 +102,7 @@ function home_label_panel(string $csrf_token, array $labels, array $home_label, 
                             <div class='arrange'>
                                 <div class='appose'>
                                     <label for='label-content-$option'>$translatedContent</label>
-                                    <textarea name='label-content' id='label-content-$option' placeholder='$translatedCode'>$content</textarea>
+                                    <textarea name='label-content' id='label-content-$option' placeholder='$translatedCode'>$contentCode</textarea>
                                 </div>
                             </div>
                             <!-- 提交按钮 -->

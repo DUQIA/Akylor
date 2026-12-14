@@ -24,6 +24,11 @@ $_SESSION['csrf_token'] = $csrf_token; // 存储 token
 // 根据文件确定步骤
 $step = file_exists(dirname(__DIR__) . '/config.php') ? 4 : 1;
 
+// 已安装：重装页面只有管理员会话才能访问，否则跳转到后台登录
+if ($step === 4 && !session_valid()) {
+    redirect('/login');
+}
+
 // 连接数据库
 function sql_conn(): mysqli
 {
@@ -41,6 +46,7 @@ function sql_create(mysqli $conn): void
     $sql_ip_log = 'ip_log';
     $sql_home_config = 'home_config';
     $sql_home_labels = 'home_labels';
+    $sql_login_attempts = 'login_attempts';
     // 如果表创建，就跳过
     $sql = "CREATE TABLE IF NOT EXISTS {$sql_users} (
         id INT(6) UNSIGNED AUTO_INCREMENT PRIMARY KEY,
@@ -80,19 +86,26 @@ function sql_create(mysqli $conn): void
       label_type TEXT NOT NULL,
       label_content TEXT
     )";
+    $sql_login = "CREATE TABLE IF NOT EXISTS {$sql_login_attempts} (
+      id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+      ip VARCHAR(39) NOT NULL,
+      time INT(10) UNSIGNED NOT NULL
+      )";
     $conn->query($sql);
     $conn->query($sql_ip);
     $conn->query($sql_home);
     $conn->query($sql_labels);
+    $conn->query($sql_login);
 
     // 插入管理账户
     $ad_name = htmlspecialchars(filter_input(INPUT_POST, 'ad_name', FILTER_SANITIZE_FULL_SPECIAL_CHARS), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-    $ad_pass = htmlspecialchars(filter_input(INPUT_POST, 'ad_pass', FILTER_SANITIZE_FULL_SPECIAL_CHARS), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    $ad_pass = (string)filter_input(INPUT_POST, 'ad_pass', FILTER_DEFAULT); // 密码不做任何处理
     $hashed_pass = password_hash($ad_pass, PASSWORD_ARGON2I);
-    $cookie = htmlspecialchars($_COOKIE['UID'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-    $stmt = $conn->prepare("INSERT INTO {$sql_users} (user, pass, session_id) VALUES (?, ?, ?)");
+    $session_id = hash('sha256', session_id()); // 数据库中不保存明文的会话 ID
+    $is_active = 1; // 管理员账户默认激活
+    $stmt = $conn->prepare("INSERT INTO {$sql_users} (user, pass, session_id, is_active) VALUES (?, ?, ?, ?)");
     if ($stmt) {
-        $stmt->bind_param('sss', $ad_name, $hashed_pass, $cookie);
+        $stmt->bind_param('sssi', $ad_name, $hashed_pass, $session_id, $is_active);
         $stmt->execute();
         $stmt->close();
     }
@@ -110,15 +123,15 @@ function write_config(): void
     file_put_contents(dirname(__DIR__) . '/config.php', $config_content, LOCK_EX);
 }
 
-// 获取当前步骤，且文件不存在
-$step = isset($_POST['step']) && $step !== 4 ? $_POST['step'] : $step;
+// 获取当前步骤，且文件不存在（只接受整数）
+$step = (isset($_POST['step']) && is_string($_POST['step']) && preg_match('/^\d+$/', $_POST['step']) === 1 && $step !== 4) ? (int)$_POST['step'] : $step;
 
 // 安装步骤 引用 外部步骤和内部步骤保持一致
 function install_step(int &$step): int
 {
     try {
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-          !isset($_POST['csrf_token']) || hash_equals($_SESSION['csrf_token'], $_POST['csrf_token']) ?: die('CSRF token validation failed');
+            csrf_check(); // CSRF 保护
             switch ($step) {
                 case 1:
                     $_SESSION['db_host'] = filter_input(INPUT_POST, 'db_host', FILTER_SANITIZE_URL);
@@ -228,7 +241,7 @@ if ($step === 1) {
       </body>
       <?php
         $db = dirname(__DIR__) . '/db_dispose.php';
-        (file_exists($db)) ? include $db : die('File does not exist');
+        (file_exists($db)) ? include_once $db : die('File does not exist');
         try {
           // IP记录
           $db_class = new Db();
